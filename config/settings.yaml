@@ -1,0 +1,96 @@
+# 全局配置。所有字段由 src/auction_sniper/config.py 校验，未知字段会直接报错。
+window:
+  # 按标题关键字模糊匹配游戏窗口（不区分大小写）
+  title_keywords: ["三角洲行动", "Delta Force", "DELTA FORCE"]
+  class_keywords: []
+  # 排除自身/编辑器等误匹配窗口
+  exclude_keywords:
+    ["auction-sniper", "Visual Studio Code", "Windows PowerShell", "Windows Terminal", "cmd.exe"]
+  # 抓屏前是否把游戏窗口置前
+  require_foreground: true
+
+capture:
+  # auto -> dxcam 优先，失败退回 mss
+  backend: auto
+  monitor_index: 0
+  # 识别用分辨率宽（4K 全屏时降到 1920 再识别，单帧耗时可降数倍；null = 不缩放）
+  downscale_width: 1920
+  grab_timeout_ms: 200
+  # 平均亮度低于该值视为黑帧（独占全屏抓不到画面的典型症状）
+  black_frame_mean: 3.0
+
+safety:
+  # 关键安全开关：为 true 时任何点击/按键都不会真正发出
+  dry_run: true
+  stop_hotkey: f12
+  marker_hotkey: f9
+  # 底层点击方式：sendinput / sendinput_long（只用系统级 SendInput，不做消息注入）
+  # 用 `sniper input-probe --elevate --i-understand` 现场确认
+  click_method: sendinput
+  click_budget: 400
+  min_click_interval_ms: 250
+  watchdog_seconds: 2.0
+  # 允许的客户区宽高比范围（16:9 ≈ 1.78，4K 与 1365x768 都在内）
+  aspect_range: [1.70, 1.85]
+
+logging:
+  dir: logs
+  level: INFO
+  rotation: 20 MB
+  retention: 20
+  jsonl: true
+
+layouts:
+  dir: config/layouts
+  # 基础布局：像素坐标基于其 reference_size，运行时按实际客户区等比换算
+  base_file: _base.yaml
+
+snipe:
+  # 点亮即点的轮询参数
+  poll_hz: 20
+  # 连续多少帧识别为「可购买」才真正点击（防过渡动画误判）
+  confirm_frames: 2
+  timeout_s: 90
+  # 按下时长：实测 45ms 会被游戏丢弃，140ms 才稳定生效（input-probe 测定）
+  click_hold_ms: 140
+  # 抓取按钮 ROI 时额外留出的像素（用于证据截图）
+  capture_pad: 48
+  # 红价代表余额不足；保持 true 表示「红价也点」（按钮点亮即可点）
+  allow_red_price: true
+  # 连续多少帧失去前台就停止（否则会盯着别的窗口傻等）
+  foreground_grace_frames: 10
+
+buy:
+  # 二级「外观购买」界面的处置参数
+  dialog_open_timeout_ms: 1500
+  # 弹窗出现后观察多久（模态有淡入动画，等画面静止再判定）
+  settle_ms: 450
+  settle_min_ms: 260
+  settle_diff: 1.2
+  # 购买点击后观察结果的时长
+  result_wait_ms: 2500
+  # 是否真的点「购买」。保持 false：只定位判定，人工核对无误后再打开
+  allow_buy: false
+  max_buy_clicks: 2
+  buy_hold_ms: 140
+
+  # ---- 连点模式：倒计时到点后持续点击，直到弹窗消失 ----
+  # 用 --burst 开启（会同时开启购买）
+  burst_enabled: false
+  # 倒计时剩余多少秒开始连点
+  trigger_remaining_s: 1.0
+  # 读倒计时的轮询频率
+  countdown_poll_hz: 4
+  # 连点间隔随机区间（毫秒），刻意不做成固定节奏
+  burst_click_min_ms: 40
+  burst_click_max_ms: 110
+  # 连点时的按下时长：实测 30ms 即可生效（input-probe --hold-sweep 测定），这里取 50ms 留余量
+  burst_press_ms: 50
+  # 连点期间的最小点击间隔（普通模式仍受 safety.min_click_interval_ms 限制）
+  burst_min_gap_ms: 30
+  # 安全阀：最多点击次数 / 最长持续秒数 / 最长等待秒数
+  max_burst_clicks: 40
+  max_burst_s: 15
+  burst_wait_s: 300
+  # 点击点随机偏移像素
+  point_jitter_px: 2
