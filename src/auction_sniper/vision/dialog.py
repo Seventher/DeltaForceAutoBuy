@@ -166,7 +166,7 @@ def probe_dialog(
 
 
 def dialog_rois(layout, width: int, height: int) -> dict[str, Rect]:
-    """二级界面相关的全部 ROI（客户区坐标）。"""
+    """二级界面 / 列表相关的全部 ROI（客户区坐标）。"""
     return {
         "bg": layout.resolve("bg_probe_band", width, height),
         "banner": layout.resolve("banner_probe_band", width, height),
@@ -175,4 +175,5 @@ def dialog_rois(layout, width: int, height: int) -> dict[str, Rect]:
         "panel": layout.resolve("dialog_panel", width, height),
         "recharge": layout.resolve("balance_recharge", width, height),
         "cancel": layout.resolve("balance_cancel", width, height),
+        "refresh": layout.resolve("btn_refresh", width, height),
     }

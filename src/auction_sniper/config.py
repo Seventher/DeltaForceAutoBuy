@@ -126,6 +126,38 @@ class BuyCfg(_Strict):
     point_jitter_px: int = Field(default=2, ge=0, le=12)
 
 
+class LoopCfg(_Strict):
+    """「抢完 → 刷新 → 再抢」的循环参数。"""
+
+    # 最多执行多少轮；0 = 无限（只能靠 F12 / 手动结束）
+    max_rounds: int = Field(default=0, ge=0, le=100000)
+    # 连续多少轮等不到可购买按钮就退避休息（不会退出循环）
+    max_idle_rounds: int = Field(default=3, ge=1, le=20)
+    # 连续空轮后的退避时长
+    idle_sleep_ms: int = Field(default=1500, ge=0, le=60000)
+    # 点刷新后等待列表恢复的最长时间
+    refresh_wait_ms: int = Field(default=3000, ge=300, le=15000)
+    # 二级窗口消失后，延迟多久再点刷新（给界面完成收起动画的时间）
+    refresh_delay_ms: int = Field(default=1000, ge=0, le=10000)
+    # 点刷新后的按下时长
+    refresh_hold_ms: int = Field(default=140, ge=10, le=300)
+    # 列表「稳定」判据：连续多少帧完全相同
+    stable_frames: int = Field(default=2, ge=1, le=10)
+
+    # ---- 自愈 ----
+    # 余额不足时点「取消」关掉横幅（绝不会点「充值」）
+    recover_no_balance: bool = True
+    # 二级窗口卡住时用 Esc 关闭
+    recover_close_dialog: bool = True
+    # 异常后退避时长（指数增长到上限）
+    error_backoff_ms: int = Field(default=500, ge=0, le=60000)
+    error_backoff_max_ms: int = Field(default=5000, ge=100, le=120000)
+    # 每轮开始时重置点击预算（否则长时间运行会被预算提前掐断）
+    reset_budget_each_round: bool = True
+    # 全局点击上限：0 = 不限
+    max_total_clicks: int = Field(default=0, ge=0)
+
+
 class Settings(_Strict):
     window: WindowCfg = WindowCfg()
     capture: CaptureCfg = CaptureCfg()
@@ -134,6 +166,7 @@ class Settings(_Strict):
     layouts: LayoutsCfg = LayoutsCfg()
     snipe: SnipeCfg = SnipeCfg()
     buy: BuyCfg = BuyCfg()
+    loop: LoopCfg = LoopCfg()
 
     # 项目根目录（settings.yaml 的上级目录的上级），不参与序列化
     root: Path = Field(default=Path("."), exclude=True)

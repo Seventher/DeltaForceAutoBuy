@@ -16,6 +16,7 @@ echo   已进入管理员环境，当前目录：%CD%
 echo   建议先跑： sniper doctor
 echo   真实点击： sniper snipe-flow --live
 echo   连点抢购： sniper snipe-flow --live --burst
+echo   刷新循环： sniper snipe-flow --live --loop
 echo   离线判定： sniper snipe-flow --image assets\reference\buy_dialog_1365x768.png
 echo.
 cmd /k

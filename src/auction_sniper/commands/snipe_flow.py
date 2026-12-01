@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
+import cv2
 import numpy as np
 from loguru import logger
 from rich.console import Console
@@ -55,6 +57,14 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     )
     p.add_argument("--unlock-roi", default="btn_action", help="解锁按钮 ROI")
     p.add_argument("--timeout", type=float, default=None, help="等待按钮点亮的秒数")
+    p.add_argument(
+        "--loop",
+        nargs="?",
+        type=int,
+        const=0,
+        default=None,
+        help="循环模式：抢完→刷新→再抢。--loop 用配置的轮数，--loop 5 表示最多 5 轮（隐含 --burst）",
+    )
     p.add_argument("--save-dir", type=Path, default=None, help="证据目录")
     p.set_defaults(func=run)
 
@@ -131,11 +141,18 @@ def run(args: argparse.Namespace) -> int:
     settings, guard = boot(args, "flow", live=args.live)
     console = Console()
 
-    if args.burst:
+    if args.burst or args.loop is not None:
         settings.buy.burst_enabled = True
         settings.buy.allow_buy = True
     elif args.allow_buy:
         settings.buy.allow_buy = True
+
+    if args.loop is not None:
+        if args.loop > 0:
+            settings.loop.max_rounds = args.loop
+        loop_enabled = True
+    else:
+        loop_enabled = False
 
     if settings.buy.burst_enabled:
         # 连点节奏由 burst_click_min/max 控制，安全层的 250ms 下限会把频率压到 4/s 以下
@@ -184,6 +201,13 @@ def run(args: argparse.Namespace) -> int:
             f" 触发=剩余{settings.buy.trigger_remaining_s:.1f}s"
             f" 上限={settings.buy.max_burst_clicks}次/{settings.buy.max_burst_s:.0f}s"
             if settings.buy.burst_enabled
+            else ""
+        )
+        + (
+            f"\n流程 刷新循环：{'无限轮' if settings.loop.max_rounds <= 0 else f'最多 {settings.loop.max_rounds} 轮'}，"
+            f"二级窗口消失后延迟 {settings.loop.refresh_delay_ms}ms 再刷新；"
+            "除 F12 外任何异常都自动回到「监测购买按钮」"
+            if loop_enabled
             else ""
         )
     )
@@ -259,17 +283,165 @@ def run(args: argparse.Namespace) -> int:
 
     stage1 = None
     buy_result = None
+    loop_result = None
     evidence_paths: list[str] = []
     preflight = None
+
+    def probe_current(frame):
+        return probe_dialog(
+            frame.crop_safe(dialog_rois_live["bg"]),
+            frame.crop_safe(dialog_rois_live["banner"]),
+            frame.crop_safe(dialog_rois_live["buy"]),
+        )
+
+    def buy_once() -> BuyFlowResult:
+        cfg = BuyFlowConfig.from_settings(settings.buy, settings.snipe)
+        b_runner = BuyFlowRunner(
+            guard=guard,
+            cfg=cfg,
+            frame_provider=full_frame,
+            clicker=make_clicker(settings.buy.buy_hold_ms),
+            burst_clicker=make_clicker(settings.buy.burst_press_ms),
+            rois=dialog_rois_live,
+            foreground_check=lambda: is_foreground(info.hwnd),
+            countdown_reader=read_countdown,
+            logger_scope="flow",
+        )
+        res = b_runner.run()
+        reset_budget_if_needed()
+        p = evidence_from_frame(full_frame(), dialog_rois_live, evidence_dir, f"round_stage2_{len(evidence_paths)}")
+        if p:
+            evidence_paths.append(str(p))
+        return res
+
+    def refresh_list() -> tuple[float, float] | None:
+        """点右上角的环形刷新按钮。只在确认没有弹窗时执行。"""
+        frame = full_frame()
+        probe = probe_current(frame)
+        if probe.present:
+            logger.bind(scope="loop").error(f"刷新前发现弹窗仍在（{probe.state.value}），拒绝点击刷新")
+            return None
+        roi = dialog_rois_live["refresh"]
+        crop = frame.crop_safe(roi)
+        if crop is None or crop.size == 0:
+            logger.bind(scope="loop").error(f"刷新按钮 ROI 不在抓取范围内: {roi}")
+            return None
+        cx, cy = frame.point_from_crop(roi, crop.shape[1] // 2, crop.shape[0] // 2)
+        ok = make_clicker(settings.loop.refresh_hold_ms)(cx, cy, "refresh")
+        return (cx, cy) if ok else None
+
+    def wait_list_ready() -> bool:
+        deadline = time.monotonic() + settings.loop.refresh_wait_ms / 1000.0
+        stable = 0
+        prev = None
+        while time.monotonic() < deadline:
+            guard.check()
+            frame = full_frame()
+            if probe_current(frame).present:
+                stable = 0
+                prev = None
+                time.sleep(0.05)
+                continue
+            thumb = cv2.resize(
+                cv2.cvtColor(frame.image, cv2.COLOR_BGR2GRAY), (96, 54), interpolation=cv2.INTER_AREA
+            )
+            if prev is not None and float(np.abs(thumb.astype(np.int16) - prev.astype(np.int16)).mean()) <= 1.0:
+                stable += 1
+            else:
+                stable = 0
+            prev = thumb
+            if stable >= settings.loop.stable_frames:
+                logger.bind(scope="loop").info("列表已刷新并稳定")
+                return True
+            time.sleep(0.05)
+        return False
+
+    def click_roi(roi_name: str, label: str, hold_ms: int | None = None) -> tuple[float, float] | None:
+        """点某个布局 ROI 的中心（坐标经帧换算并做越界自检）。"""
+        frame = full_frame()
+        roi = dialog_rois_live.get(roi_name) or layout.resolve(roi_name, w, h)
+        crop = frame.crop_safe(roi)
+        if crop is None or crop.size == 0:
+            logger.bind(scope="loop").error(f"{label}: ROI {roi_name} 不在抓取范围内")
+            return None
+        cx, cy = frame.point_from_crop(roi, crop.shape[1] // 2, crop.shape[0] // 2)
+        if not (roi.x + info.client_x - 8 <= cx <= roi.x + info.client_x + roi.w + 8):
+            logger.bind(scope="loop").error(f"{label}: 坐标越界 ({cx:.0f},{cy:.0f})")
+            return None
+        ok = make_clicker(hold_ms if hold_ms is not None else settings.loop.refresh_hold_ms)(cx, cy, label)
+        return (cx, cy) if ok else None
+
+    def press_esc() -> bool:
+        """用 SendInput 发一次 Esc（关闭卡住的弹窗，等价于用户按 Esc）。"""
+        if controller is None:
+            guard.allow_input("esc", "recover")
+            return True
+        try:
+            return controller.tap_key("esc", label="recover-esc")
+        except Exception as exc:
+            logger.bind(scope="loop").warning(f"发送 Esc 失败: {exc}")
+            return False
+
+    def recover_to_list(why: str) -> bool:
+        """把界面拉回「关注列表」：关弹窗 → 点刷新 → 等列表稳定。
+
+        绝不点击「充值」；余额不足横幅只点「取消」。
+        """
+        log = logger.bind(scope="loop")
+        log.warning(f"自愈开始（{why}）")
+        if args.live and not is_admin():
+            log.error("非管理员无法发送点击，自愈不可用")
+            return False
+        for attempt in range(1, 4):
+            guard.check()
+            try:
+                frame = full_frame()
+            except Exception as exc:
+                log.warning(f"自愈第 {attempt} 次：抓屏失败 {exc}")
+                time.sleep(0.3)
+                continue
+            probe = probe_current(frame)
+            log.info(f"自愈第 {attempt} 次：当前界面 {probe.state.value}")
+
+            if probe.state is DialogState.NO_BALANCE:
+                if not settings.loop.recover_no_balance:
+                    log.warning("配置禁止自动关闭余额不足横幅")
+                    return False
+                point = click_roi("cancel", "recover-cancel")
+                if point is None:
+                    log.warning("点「取消」失败，改用 Esc")
+                    press_esc()
+                time.sleep(0.45)
+                continue
+
+            if probe.present:  # 外观购买弹窗还在
+                if not settings.loop.recover_close_dialog:
+                    log.warning("配置禁止自动关闭二级窗口")
+                    return False
+                if not press_esc():
+                    click_roi("dialog_esc", "recover-dialog-esc")
+                time.sleep(0.45)
+                continue
+
+            # 已经是列表：刷新并等稳定
+            point = refresh_list()
+            if point is None:
+                time.sleep(0.3)
+                continue
+            return wait_list_ready()
+
+        log.error(f"自愈失败（{why}），界面仍未回到列表")
+        return False
+
+    def reset_budget_if_needed() -> None:
+        if settings.loop.reset_budget_each_round:
+            guard.budget.reset()
+
     try:
         # 前置检查：界面上是否已经挂着模态（余额不足横幅 / 未关闭的购买弹窗）
         # 置前后 dxcam 可能给到过期帧，先丢弃两帧
         frame0 = source.discard_stale(full_rect, times=3)
-        preflight = probe_dialog(
-            frame0.crop_safe(dialog_rois_live["bg"]),
-            frame0.crop_safe(dialog_rois_live["banner"]),
-            frame0.crop_safe(dialog_rois_live["buy"]),
-        )
+        preflight = probe_current(frame0)
         if preflight.state is DialogState.NO_BALANCE:
             console.print(
                 "[red]当前界面已处于「余额不足」提示[/red]（常驻横幅）。\n"
@@ -283,30 +455,31 @@ def run(args: argparse.Namespace) -> int:
             )
 
         if preflight.state is DialogState.ABSENT:
-            stage1 = runner.run()
-        if (stage1 is not None and stage1.outcome in (ClickOutcome.SENT, ClickOutcome.DRY_RUN)) or (
-            stage1 is None and preflight.state is not DialogState.ABSENT
-        ):
-            if stage1 is not None and stage1.outcome is ClickOutcome.DRY_RUN:
-                logger.bind(scope="flow").info("dry-run：跳过二级界面判定（没有真实弹出）")
-            else:
-                buy_cfg = BuyFlowConfig.from_settings(settings.buy, settings.snipe)
-                buy_runner = BuyFlowRunner(
+            if loop_enabled:
+                from ..flows.refresh_loop import RefreshLoopRunner
+
+                loop_runner = RefreshLoopRunner(
                     guard=guard,
-                    cfg=buy_cfg,
-                    frame_provider=full_frame,
-                    clicker=make_clicker(settings.buy.buy_hold_ms),
-                    burst_clicker=make_clicker(settings.buy.burst_press_ms),
-                    rois=dialog_rois_live,
+                    cfg=settings.loop,
+                    arm=runner.run,
+                    buy=buy_once,
+                    refresh=refresh_list,
+                    wait_list=wait_list_ready,
+                    recover=recover_to_list,
                     foreground_check=lambda: is_foreground(info.hwnd),
-                    countdown_reader=read_countdown,
-                    logger_scope="flow",
+                    logger_scope="loop",
                 )
-                buy_result = buy_runner.run()
-                snap = full_frame()
-                p = evidence_from_frame(snap, dialog_rois_live, evidence_dir, "after_stage2")
-                if p:
-                    evidence_paths.append(str(p))
+                loop_result = loop_runner.run()
+            else:
+                stage1 = runner.run()
+                if stage1.outcome in (ClickOutcome.SENT, ClickOutcome.DRY_RUN):
+                    if stage1.outcome is ClickOutcome.DRY_RUN:
+                        logger.bind(scope="flow").info("dry-run：跳过二级界面判定（没有真实弹出）")
+                    else:
+                        buy_result = buy_once()
+        elif preflight.state is not DialogState.ABSENT and not loop_enabled:
+            logger.bind(scope="flow").info("界面已有弹窗：直接判定二级界面")
+            buy_result = buy_once()
     except StopRequested as exc:
         console.print(f"[yellow]已急停: {exc}[/yellow]")
         return EXIT_ABORTED
@@ -321,7 +494,28 @@ def run(args: argparse.Namespace) -> int:
         table.add_row("运行模式", "[bold red]LIVE（会发出真实点击）[/bold red]")
     if preflight is not None:
         table.add_row("前置界面", f"{preflight.state.value} ({preflight.reason})")
-    if stage1 is not None:
+    if loop_result is not None:
+        table.add_row("流程", f"刷新循环（{len(loop_result.rounds)} 轮）")
+        table.add_row("停止原因", f"{loop_result.stop_code.value} - {loop_result.stop_reason}")
+        table.add_row("自愈次数", str(loop_result.recoveries))
+        table.add_row("疑似成交", f"{loop_result.bought_rounds} 轮")
+        table.add_row("总点击", f"{loop_result.total_clicks} 次")
+        rounds_table = Table(title="每轮明细", header_style="bold")
+        for col in ("轮", "按钮", "价格", "二级结果", "连点", "均间隔", "刷新", "备注"):
+            rounds_table.add_column(col)
+        for r in loop_result.rounds:
+            rounds_table.add_row(
+                str(r.index),
+                r.unlock_state,
+                r.price_color,
+                r.buy_outcome or "-",
+                str(r.buy_clicks),
+                f"{r.interval_avg_ms:.0f}ms" if r.interval_avg_ms else "-",
+                "是" if r.refreshed else "否",
+                r.note[:40],
+            )
+        console.print(rounds_table)
+    elif stage1 is not None:
         table.add_row(
             "解锁点击", {"sent": "已发送", "dry-run": "dry-run 拦截", "blocked": "未点击"}[stage1.outcome.value]
         )
@@ -348,7 +542,18 @@ def run(args: argparse.Namespace) -> int:
             table.add_row("实际节奏", f"约 {1000 / cycle:.1f} 次/秒（按压 {settings.buy.burst_press_ms}ms）")
         if buy_result.last_probe is not None:
             table.add_row("二级识别", buy_result.last_probe.describe())
-    table.add_row("证据", str(evidence_dir))
+    if loop_result is not None and loop_result.stop_code.value in {
+        "no_balance",
+        "dialog_stuck",
+        "refresh_failed",
+        "idle",
+        "foreground_lost",
+        "error",
+    }:
+        console.print(
+            f"[yellow]循环因 {loop_result.stop_code.value} 结束[/yellow]：{loop_result.stop_reason}\n"
+            "（通常说明自愈也没能把界面拉回列表，请人工确认界面状态）"
+        )
     console.print(table)
     for p in evidence_paths:
         console.print(f"证据图: {p}")
@@ -413,6 +618,21 @@ def run(args: argparse.Namespace) -> int:
         return EXIT_NO_BALANCE
     if preflight is not None and preflight.state is DialogState.NO_BALANCE:
         return EXIT_NO_BALANCE
+    if loop_result is not None:
+        from ..flows.refresh_loop import StopCode
+
+        code = loop_result.stop_code
+        if code is StopCode.NO_BALANCE:
+            return EXIT_NO_BALANCE
+        if code is StopCode.STOP_REQUESTED:
+            return EXIT_ABORTED
+        if code is StopCode.FOREGROUND_LOST:
+            return EXIT_NOT_FOREGROUND
+        if code is StopCode.IDLE:
+            return EXIT_NOT_READY
+        if code is StopCode.DRY_RUN:
+            return EXIT_OK
+        return EXIT_OK
     if stage1 is not None and stage1.outcome in (ClickOutcome.SENT, ClickOutcome.DRY_RUN):
         return EXIT_OK
     if buy_result is not None:

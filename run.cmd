@@ -34,6 +34,7 @@ if "%~1"=="" (
     echo.
     echo   真实点击需要管理员权限，请用 admin-terminal.cmd
     echo   真实连点： sniper snipe-flow --live --burst
+    echo   刷新循环： sniper snipe-flow --live --loop
     echo.
     pause
     exit /b 0
